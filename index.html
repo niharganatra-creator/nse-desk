@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>NSE Trading Desk</title>
+<link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icon-192.png">
+<meta name="theme-color" content="#2547A6"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="NSE Desk">
+<style>
+  :root { --bg:#F2F4F7; --ink:#131B25; --muted:#5A6574; --line:#DEE3EA; --accent:#2547A6 }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0D1218; --ink:#E6EBF1; --muted:#98A3B2; --line:#263140; --accent:#8FA8F2; color-scheme: dark } }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif }
+  .box { max-width:26rem; margin:0 auto; padding:48px 20px; display:grid; gap:12px }
+  input { width:100%; box-sizing:border-box; font-size:17px; padding:12px; border:1px solid var(--line); border-radius:10px; background:transparent; color:inherit }
+  button { font-size:16px; padding:12px 18px; border:0; border-radius:10px; background:var(--accent); color:#fff }
+  .muted { color:var(--muted); font-size:14px }
+</style></head>
+<body><div class="box" id="box"><h2 style="margin:0">NSE Trading Desk</h2><p class="muted" id="msg">Opening the latest update…</p></div>
+<script>
+var Desk = (() => {                 // var: one global the loader and the app share
+  "use strict";
+  const te = s => new TextEncoder().encode(s), td = b => new TextDecoder().decode(b);
+  const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const b64u = s => b64(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - s.length % 4) % 4));
+  const enc64 = u => { let s = ""; for (const c of u) s += String.fromCharCode(c); return btoa(s); };
+  const enc64u = u => enc64(u).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const hex = u => Array.from(u).map(x => x.toString(16).padStart(2, "0")).join("");
+  const store = {
+    get(k) { try { return localStorage.getItem(k) || ""; } catch (e) { return ""; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+    del(k) { try { localStorage.removeItem(k); } catch (e) {} } };
+  const DEV = "nse-desk-device", OLD = "nse-desk-key", CKS = "nse-desk-ck";
+  const aes = (raw, use) => crypto.subtle.importKey("raw", raw, "AES-GCM", false, [use]);
+  const fail = code => { const e = new Error(code); e.code = code; return e; };
+  async function unwrap(raw, s, label) {
+    return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64(s.n), additionalData: te(label) }, await aes(raw, "decrypt"), b64(s.w)));
+  }
+  async function wrap(raw, data, label) {
+    const n = crypto.getRandomValues(new Uint8Array(12));
+    const w = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: n, additionalData: te(label) }, await aes(raw, "encrypt"), data));
+    return { n: enc64(n), w: enc64(w) };
+  }
+  function device() { try { return JSON.parse(store.get(DEV) || "null"); } catch (e) { return null; } }
+  function cks() { try { return JSON.parse(store.get(CKS) || "{}"); } catch (e) { return {}; } }
+  function remember(e, ck) {
+    const m = cks(); m[e] = enc64u(ck);
+    const keep = Object.keys(m).sort((a, b) => b - a).slice(0, 3);
+    store.set(CKS, JSON.stringify(Object.fromEntries(keep.map(k => [k, m[k]]))));
+  }
+  async function claim(kr, code) {
+    const [iid, sec] = String(code).split(".");
+    const s = (kr.invites || {})[iid];
+    if (!s || !sec) throw fail("expired");
+    let inner;
+    try { inner = JSON.parse(td(await unwrap(b64u(sec), s, "nse-desk-invite:" + iid))); } catch (e) { throw fail("bad"); }
+    store.set(DEV, JSON.stringify(inner)); store.del(OLD); store.del(CKS);
+  }
+  async function siteKey(kr) {
+    const e = String(kr.epoch), d = device();
+    if (d && d.id) {
+      const s = (kr.slots || {})[d.id];
+      if (!s) { store.del(DEV); store.del(CKS); throw fail("removed"); }
+      const ck = await unwrap(b64u(d.k), s, `nse-desk-slot:${d.id}:${e}`); remember(e, ck); return ck;
+    }
+    const old = store.get(OLD);
+    if (old && kr.legacy) {
+      const base = await crypto.subtle.importKey("raw", te(old), "PBKDF2", false, ["deriveBits"]);
+      const kk = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: b64(kr.legacy.salt), iterations: kr.legacy.iter }, base, 256));
+      const ck = await unwrap(kk, kr.legacy, `nse-desk-legacy:${e}`); remember(e, ck); return ck;
+    }
+    if (old) { store.del(OLD); store.del(CKS); throw fail("retired"); }
+    throw fail("none");
+  }
+  async function open(env, kr) {
+    const e = String(env.epoch), m = cks();
+    let ck = null;
+    if (kr && String(kr.epoch) === e) ck = await siteKey(kr);
+    else if (m[e]) ck = b64u(m[e]);
+    if (!ck) throw fail("pending");
+    const dk = await unwrap(ck, env.dk, "nse-desk-dk:" + env.kind);
+    const aad = te(env.kind === "app" ? "nse-trading-desk" : "nse-desk-live");
+    return td(await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64(env.nonce), additionalData: aad }, await aes(dk, "decrypt"), b64(env.ct)));
+  }
+  async function keep(name, obj) { try { const c = await caches.open("nse-desk-data"); await c.put("/_desk/" + name, new Response(JSON.stringify(obj))); } catch (e) {} }
+  async function saved(name) { try { const c = await caches.open("nse-desk-data"); const r = await c.match("/_desk/" + name); return r ? await r.json() : null; } catch (e) { return null; } }
+  async function ref(repo, branch) {
+    try { const r = await fetch(`https://api.github.com/repos/${repo}/git/ref/heads/${branch}`, { cache: "no-cache" });
+          if (r.ok) return (await r.json()).object.sha; } catch (e) {}
+    return null;
+  }
+  async function raw(repo, branch, name) {         // the newest commit through GitHub's API; the branch itself (up to 5 minutes old) if that's busy
+    const sha = await ref(repo, branch);
+    const r = await fetch(`https://raw.githubusercontent.com/${repo}/${sha || branch}/${name}`, { cache: sha ? "force-cache" : "no-cache" });
+    if (!r.ok) throw fail("net");
+    return r.json();
+  }
+  async function keyring(fresh) {
+    let kr = null;
+    try { const r = await fetch("keyring.json", { cache: "no-cache" }); if (r.ok) kr = await r.json(); } catch (e) {}
+    if (kr && kr.src && fresh) { try { const k2 = await raw(kr.src.repo, "main", "keyring.json"); if (k2 && k2.v === 3) kr = k2; } catch (e) {} }
+    if (kr) await keep("keyring", kr); else kr = await saved("keyring");
+    return kr;
+  }
+  let LATEST = null;                               // the newest minute file seen: {n, env}
+  async function minute(repo, branch) {            // the agent writes each update to m/<minute>.json just after the minute starts;
+    const now = Date.now(), N = Math.floor(now / 60000);   // a name nobody fetched before is always fresh, with no API limit
+    for (let n = (now / 1000) % 60 >= 40 ? N : N - 1; n >= N - 7; n--) {   // asking before it's pushed hides it for a minute
+      if (LATEST && n <= LATEST.n) return LATEST.env;
+      try {
+        const r = await fetch(`https://raw.githubusercontent.com/${repo}/${branch}/m/${n}.json`);
+        if (r.ok) { LATEST = { n, env: await r.json() }; return LATEST.env; }
+      } catch (e) {}
+    }
+    return LATEST ? LATEST.env : null;
+  }
+  async function feed(kr, name) {
+    const { repo, branch } = kr.src;
+    let env = null;
+    try {
+      const m = await minute(repo, branch);
+      if (m && name === "live.json") env = m;
+      else if (m && m.app && name === "data.json") {
+        const r = await fetch(`https://raw.githubusercontent.com/${repo}/${branch}/${m.app}`);
+        if (r.ok) env = await r.json();
+      }
+    } catch (e) {}
+    if (!env) try { env = await raw(repo, branch, name); } catch (e) {}
+    if (env) await keep(name, env); else env = await saved(name);
+    if (!env) throw fail("net");
+    return env;
+  }
+  async function topic(ck) {
+    const k = await crypto.subtle.importKey("raw", ck, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    return "nsedesk" + hex(new Uint8Array(await crypto.subtle.sign("HMAC", k, te("push-topic")))).slice(0, 24);
+  }
+  async function subId(endpoint) { return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", te(endpoint)))).slice(0, 16); }
+  async function postSubscription(kr, sub) {
+    const d = device();
+    if (!d || !d.id) throw fail("legacy");
+    const ck = await siteKey(kr);
+    const w = await wrap(ck, te(JSON.stringify(sub)), "nse-desk-push:" + d.id);
+    const r = await fetch("https://ntfy.sh/" + await topic(ck), { method: "POST", body: JSON.stringify({ d: d.id, n: w.n, w: w.w }) });
+    if (!r.ok) throw fail("net");
+  }
+  return { b64u, store, fail, device, claim, siteKey, open, keyring, feed, saved, keep, postSubscription, subId, DEV, OLD };
+})();
+</script>
+<script>
+"use strict";
+// Every device has its own key, kept in this browser only. GitHub only ever holds encrypted files.
+let invite = "";
+if (location.hash.startsWith("#i=")) invite = decodeURIComponent(location.hash.slice(3));
+if (location.hash.startsWith("#k=")) Desk.store.set(Desk.OLD, decodeURIComponent(location.hash.slice(3)));
+if (location.hash) history.replaceState(null, "", location.pathname);
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+const SAY = {
+  expired: "This invite has run out (they last 15 minutes) or was cancelled. Make a new one on a device you've already added: Desk → Your devices → Add a device.",
+  removed: "This device was removed from your desk, so it can't open new updates. Ask for a new invite from a device you've added.",
+  retired: "The original shared key has been retired. Open a fresh invite from a device you've added.",
+  none: "Open the invite link from a device you've already added, or paste it here.",
+  bad: "That invite didn't open the update. Paste the whole link and try again.",
+  pending: "The desk is switching to new keys after a device change. Try again in a minute.",
+  net: "The update couldn't be downloaded right now, and no saved copy is on this device yet. Check your connection." };
+function ask(code) {
+  document.getElementById("box").innerHTML = `<h2 style="margin:0">NSE Trading Desk</h2><p>${SAY[code] || SAY.bad}</p>
+    <input id="k" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste the invite link">
+    <button id="go">Open</button>
+    <p class="muted">An invite works for 15 minutes. After that this device keeps its own key, stored only here. GitHub only ever holds encrypted files.</p>`;
+  document.getElementById("go").onclick = () => {
+    const v = document.getElementById("k").value.trim(), m = v.match(/#i=([^\s&]+)/);
+    const code = m ? decodeURIComponent(m[1]) : v;
+    if (code) start(code);
+  };
+}
+async function start(code) {
+  const kr = await Desk.keyring(true);
+  if (!kr) return ask("net");
+  try {
+    if (code) await Desk.claim(kr, code);
+    await Desk.siteKey(kr);
+  } catch (e) { return ask(e.code || "bad"); }
+  try {
+    const html = await Desk.open(await Desk.feed(kr, "data.json"), kr);
+    document.open(); document.write(html); document.close();
+  } catch (e) { ask(e.code === "net" ? "net" : "pending"); }
+}
+start(invite);
+</script></body></html>
